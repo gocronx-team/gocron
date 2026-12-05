@@ -1,6 +1,8 @@
 # pnpm 10.34+/11 不再读取 package.json 的 "pnpm.overrides"，配置统一迁到这里。
 # 这些是安全相关的最低版本约束（pin 掉有漏洞的传递依赖）。
 overrides:
+  # Keep Commitizen 4 on the supported Node versions. It only uses glob.sync.
+  'commitizen>glob': '^14.0.6'
   'nanoid@<3.3.18': 3.3.18
   yaml: '>=2.8.3'
   tar: '>=7.5.11'
@@ -33,3 +35,5 @@ overrides:
   '@commitlint/config-validator>ajv': '>=8.18.0'
   # @babel/core 任意文件读取（vite-plugin-vue-devtools 间接依赖）
   '@babel/core': '>=7.29.6'
+patchedDependencies:
+  commitizen@4.3.2: ../../patches/commitizen@4.3.2.patch
