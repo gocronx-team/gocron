@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/goccy/go-yaml"
 	"github.com/gocronx-team/gocron/internal/models"
+	"github.com/gocronx-team/gocron/internal/service"
 	"github.com/ncruces/go-sqlite3/gormlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/schema"
@@ -39,6 +41,27 @@ func setupImportExportRouter(t *testing.T) (*gin.Engine, func()) {
 type envelope struct {
 	Code int             `json:"code"`
 	Data json.RawMessage `json:"data"`
+}
+
+func importTasksYAML(t *testing.T, r *gin.Engine, body string) ImportResult {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/task/import", strings.NewReader(body))
+	req.Header.Set("Accept-Language", "en-US")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	var env envelope
+	if err := json.Unmarshal(w.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode import response: %v (body=%s)", err, w.Body.String())
+	}
+	if w.Code != http.StatusOK || env.Code != 0 {
+		t.Fatalf("import failed (status=%d, body=%s)", w.Code, w.Body.String())
+	}
+	var res ImportResult
+	if err := json.Unmarshal(env.Data, &res); err != nil {
+		t.Fatalf("decode import result: %v", err)
+	}
+	return res
 }
 
 func TestImportCreatesTasksAndHostAssoc(t *testing.T) {
@@ -211,5 +234,159 @@ tasks:
 		loaded.NotifyKeywordRegex != 1 || loaded.NotifyKeywordExclude != "ERROR: ignored" ||
 		loaded.NotifyKeywordLineMode != 1 || loaded.NotifySuccessText != "成功" || loaded.NotifyFailureText != "失败" {
 		t.Errorf("imported notify fields wrong: %+v", loaded)
+	}
+}
+
+func TestExportImportKeepsDisabledAndSecretNames(t *testing.T) {
+	r, cleanup := setupImportExportRouter(t)
+	defer cleanup()
+
+	if _, err := (&models.Task{Name: "paused", Level: models.TaskLevelParent, Spec: "0 0 3 * * *",
+		Protocol: models.TaskHTTP, Command: "http://z", HttpMethod: models.TaskHTTPMethodGet,
+		SecretNames: "S3_KEY", DependencyStatus: models.TaskDependencyStatusWeak, Status: models.Disabled}).Create(); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/task/export", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	exported := w.Body.String()
+
+	if err := models.Db.Where("name = ?", "paused").Delete(&models.Task{}).Error; err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/task/import", strings.NewReader(exported))
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	var loaded models.Task
+	if err := models.Db.Where("name = ?", "paused").First(&loaded).Error; err != nil {
+		t.Fatalf("load imported task: %v (export: %s, import: %s)", err, exported, w.Body.String())
+	}
+	if loaded.Status != models.Disabled || loaded.SecretNames != "S3_KEY" {
+		t.Errorf("status=%d secret_names=%q, want disabled and S3_KEY", loaded.Status, loaded.SecretNames)
+	}
+}
+
+func TestImportSkipsDuplicateDisabledTask(t *testing.T) {
+	r, cleanup := setupImportExportRouter(t)
+	defer cleanup()
+
+	const body = `version: 1
+tasks:
+  - name: paused
+    level: 1
+    spec: "0 0 0 1 1 *"
+    protocol: 1
+    command: "http://x"
+`
+	disabledBody := body + "    disabled: true\n"
+	if res := importTasksYAML(t, r, disabledBody); res.Created != 1 || res.Skipped != 0 {
+		t.Fatalf("initial import = %+v, want one created", res)
+	}
+	for _, retry := range []string{disabledBody, body} {
+		res := importTasksYAML(t, r, retry)
+		if res.Created != 0 || res.Skipped != 1 || !slices.Equal(res.Messages, []string{"paused: already exists, skipped"}) {
+			t.Errorf("duplicate import = %+v, want one skipped as duplicate", res)
+		}
+	}
+
+	var tasks []models.Task
+	if err := models.Db.Where("name = ?", "paused").Find(&tasks).Error; err != nil {
+		t.Fatalf("load paused tasks: %v", err)
+	}
+	if len(tasks) != 1 || tasks[0].Status != models.Disabled {
+		t.Errorf("found %d paused tasks, want exactly one disabled task", len(tasks))
+	}
+}
+
+func TestImportValidatesSecretNames(t *testing.T) {
+	r, cleanup := setupImportExportRouter(t)
+	defer cleanup()
+
+	atLimit := strings.Repeat("A", 512)
+	doc := yamlDoc{Version: 1}
+	for _, tt := range []struct {
+		name        string
+		secretNames string
+	}{
+		{name: "bad-prefix", secretNames: "1BAD"},
+		{name: "bad-characters", secretNames: "BAD-NAME"},
+		{name: "too-long", secretNames: atLimit + "A"},
+		{name: "at-limit", secretNames: atLimit + ", " + atLimit},
+	} {
+		doc.Tasks = append(doc.Tasks, yamlTask{
+			Name: tt.name, SecretNames: tt.secretNames, Level: int8(models.TaskLevelChild),
+			Protocol: int8(models.TaskHTTP), Command: "http://x",
+		})
+	}
+	body, err := yaml.Marshal(doc)
+	if err != nil {
+		t.Fatalf("encode import YAML: %v", err)
+	}
+	res := importTasksYAML(t, r, string(body))
+	wantMessages := []string{
+		"bad-prefix: invalid secret_names",
+		"bad-characters: invalid secret_names",
+		"too-long: secret_names must be at most 512 bytes after normalization",
+	}
+	if res.Created != 1 || res.Skipped != 3 || !slices.Equal(res.Messages, wantMessages) {
+		t.Errorf("import = %+v, want one created and three validation skips (%v)", res, wantMessages)
+	}
+	var tasks []models.Task
+	if err := models.Db.Find(&tasks).Error; err != nil {
+		t.Fatalf("load imported tasks: %v", err)
+	}
+	if len(tasks) != 1 || tasks[0].Name != "at-limit" || tasks[0].SecretNames != atLimit {
+		t.Errorf("found %d tasks, want only the task with a normalized 512-byte whitelist", len(tasks))
+	}
+}
+
+func TestImportSchedulesOnlyEnabledParentTasks(t *testing.T) {
+	r, cleanup := setupImportExportRouter(t)
+	defer cleanup()
+	if err := models.Db.AutoMigrate(&models.Setting{}); err != nil {
+		t.Fatalf("migrate scheduler settings: %v", err)
+	}
+	service.ServiceTask.StartScheduler()
+	defer service.ServiceTask.StopScheduler()
+
+	const body = `version: 1
+tasks:
+  - name: paused
+    level: 1
+    spec: "0 0 0 1 1 *"
+    protocol: 1
+    command: "http://x"
+    disabled: true
+  - name: old-file
+    level: 1
+    spec: "0 0 0 1 1 *"
+    protocol: 1
+    command: "http://x"
+`
+	if res := importTasksYAML(t, r, body); res.Created != 2 || res.Skipped != 0 {
+		t.Fatalf("import = %+v, want two created", res)
+	}
+	for _, tt := range []struct {
+		name   string
+		status models.Status
+	}{
+		{name: "paused", status: models.Disabled},
+		{name: "old-file", status: models.Enabled},
+	} {
+		var loaded models.Task
+		if err := models.Db.Where("name = ?", tt.name).First(&loaded).Error; err != nil {
+			t.Fatalf("load %s: %v", tt.name, err)
+		}
+		if loaded.Status != tt.status {
+			t.Errorf("%s status = %d, want %d", tt.name, loaded.Status, tt.status)
+		}
+		// Bypass NextRunTime's status filter so a stray cron entry is visible.
+		loaded.Status = models.Enabled
+		scheduled := !service.ServiceTask.NextRunTime(loaded).IsZero()
+		if scheduled != (tt.status == models.Enabled) {
+			t.Errorf("%s scheduled = %v, want %v", tt.name, scheduled, tt.status == models.Enabled)
+		}
 	}
 }

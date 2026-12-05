@@ -44,7 +44,9 @@ type yamlTask struct {
 	NotifySuccessText     string   `yaml:"notify_success_text,omitempty"`
 	NotifyFailureText     string   `yaml:"notify_failure_text,omitempty"`
 	LogRetentionDays      int      `yaml:"log_retention_days,omitempty"`
-	Hosts                 []string `yaml:"hosts,omitempty"` // RPC 任务的执行节点(host name)
+	SecretNames           string   `yaml:"secret_names,omitempty"`
+	Disabled              bool     `yaml:"disabled,omitempty"` // 旧文件没有此字段,按启用导入
+	Hosts                 []string `yaml:"hosts,omitempty"`    // RPC 任务的执行节点(host name)
 }
 
 type yamlDoc struct {
@@ -95,6 +97,8 @@ func Export(c *gin.Context) {
 			NotifySuccessText:     t.NotifySuccessText,
 			NotifyFailureText:     t.NotifyFailureText,
 			LogRetentionDays:      t.LogRetentionDays,
+			SecretNames:           t.SecretNames,
+			Disabled:              t.Status == models.Disabled,
 		}
 		for _, h := range t.Hosts {
 			yt.Hosts = append(yt.Hosts, h.Name)
@@ -134,7 +138,6 @@ func Import(c *gin.Context) {
 		hostNameToID[h.Name] = h.Id
 	}
 
-	taskModel := new(models.Task)
 	res := ImportResult{Messages: make([]string, 0)}
 
 	for _, yt := range doc.Tasks {
@@ -157,8 +160,15 @@ func Import(c *gin.Context) {
 			yt.HttpMethod = int8(models.TaskHTTPMethodGet)
 		}
 
-		exists, _ := taskModel.NameExist(yt.Name, 0)
-		if exists {
+		var existing models.Task
+		lookup := models.Db.WithContext(c.Request.Context()).Select("id").
+			Where("name = ?", yt.Name).Limit(1).Find(&existing)
+		if lookup.Error != nil {
+			res.Skipped++
+			res.Messages = append(res.Messages, fmt.Sprintf("%s: %s", yt.Name, i18n.T(c, "operation_failed")))
+			continue
+		}
+		if lookup.RowsAffected > 0 {
 			res.Skipped++
 			res.Messages = append(res.Messages, fmt.Sprintf("%s: already exists, skipped", yt.Name))
 			continue
@@ -174,6 +184,18 @@ func Import(c *gin.Context) {
 			}
 		} else {
 			spec = ""
+		}
+
+		secretNames, ok := normalizeSecretNames(yt.SecretNames)
+		if !ok {
+			res.Skipped++
+			res.Messages = append(res.Messages, fmt.Sprintf("%s: invalid secret_names", yt.Name))
+			continue
+		}
+		if len(secretNames) > 512 {
+			res.Skipped++
+			res.Messages = append(res.Messages, fmt.Sprintf("%s: %s", yt.Name, i18n.T(c, "task_import_secret_names_too_long")))
+			continue
 		}
 
 		t := models.Task{
@@ -201,14 +223,18 @@ func Import(c *gin.Context) {
 			NotifySuccessText:     yt.NotifySuccessText,
 			NotifyFailureText:     yt.NotifyFailureText,
 			LogRetentionDays:      yt.LogRetentionDays,
+			SecretNames:           secretNames,
 			DependencyStatus:      models.TaskDependencyStatusWeak, // 不导入依赖关系
 			Status:                models.Enabled,
+		}
+		if yt.Disabled {
+			t.Status = models.Disabled
 		}
 
 		id, cerr := t.Create()
 		if cerr != nil {
 			res.Skipped++
-			res.Messages = append(res.Messages, fmt.Sprintf("%s: create failed: %v", yt.Name, cerr))
+			res.Messages = append(res.Messages, fmt.Sprintf("%s: %s", yt.Name, i18n.T(c, "save_failed")))
 			continue
 		}
 		res.Created++
@@ -231,7 +257,7 @@ func Import(c *gin.Context) {
 		}
 
 		// 启用的父任务加入调度
-		if t.Level == models.TaskLevelParent {
+		if t.Level == models.TaskLevelParent && t.Status == models.Enabled {
 			addTaskToTimer(id)
 		}
 	}
