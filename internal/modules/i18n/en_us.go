@@ -71,6 +71,7 @@ var enUS = map[string]string{
 	"hostname_exists":                        "Hostname already exists",
 	"task_name_exists":                       "Task name already exists",
 	"task_import_parse_failed":               "Failed to parse YAML, please check the file format",
+	"task_import_secret_names_too_long":      "secret_names must be at most 512 bytes after normalization",
 	"task_import_success":                    "Task import completed",
 	"retry_times_range_0_10":                 "Retry times must be between 0-10",
 	"retry_interval_range_0_3600":            "Retry interval must be between 0-3600",

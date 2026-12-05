@@ -138,7 +138,6 @@ func Import(c *gin.Context) {
 		hostNameToID[h.Name] = h.Id
 	}
 
-	taskModel := new(models.Task)
 	res := ImportResult{Messages: make([]string, 0)}
 
 	for _, yt := range doc.Tasks {
@@ -161,8 +160,15 @@ func Import(c *gin.Context) {
 			yt.HttpMethod = int8(models.TaskHTTPMethodGet)
 		}
 
-		exists, _ := taskModel.NameExist(yt.Name, 0)
-		if exists {
+		var existing models.Task
+		lookup := models.Db.WithContext(c.Request.Context()).Select("id").
+			Where("name = ?", yt.Name).Limit(1).Find(&existing)
+		if lookup.Error != nil {
+			res.Skipped++
+			res.Messages = append(res.Messages, fmt.Sprintf("%s: %s", yt.Name, i18n.T(c, "operation_failed")))
+			continue
+		}
+		if lookup.RowsAffected > 0 {
 			res.Skipped++
 			res.Messages = append(res.Messages, fmt.Sprintf("%s: already exists, skipped", yt.Name))
 			continue
@@ -184,6 +190,11 @@ func Import(c *gin.Context) {
 		if !ok {
 			res.Skipped++
 			res.Messages = append(res.Messages, fmt.Sprintf("%s: invalid secret_names", yt.Name))
+			continue
+		}
+		if len(secretNames) > 512 {
+			res.Skipped++
+			res.Messages = append(res.Messages, fmt.Sprintf("%s: %s", yt.Name, i18n.T(c, "task_import_secret_names_too_long")))
 			continue
 		}
 
@@ -223,7 +234,7 @@ func Import(c *gin.Context) {
 		id, cerr := t.Create()
 		if cerr != nil {
 			res.Skipped++
-			res.Messages = append(res.Messages, fmt.Sprintf("%s: create failed: %v", yt.Name, cerr))
+			res.Messages = append(res.Messages, fmt.Sprintf("%s: %s", yt.Name, i18n.T(c, "save_failed")))
 			continue
 		}
 		res.Created++
