@@ -27,13 +27,13 @@
     ]
   },
   "devDependencies": {
-    "@commitlint/cli": "^21.2.3",
-    "@commitlint/config-conventional": "^21.2.3",
+    "@commitlint/cli": "^21.3.0",
+    "@commitlint/config-conventional": "^21.3.0",
     "commitizen": "^4.3.2",
-    "cz-git": "^1.14.0",
-    "eslint": "^10.11.0",
+    "cz-git": "^1.14.1",
+    "eslint": "^10.16.0",
     "husky": "^9.1.7",
-    "lint-staged": "^17.6.0",
-    "prettier": "^3.9.9"
+    "lint-staged": "^17.7.0",
+    "prettier": "^3.10.2"
   }
 }
