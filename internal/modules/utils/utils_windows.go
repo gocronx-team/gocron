@@ -41,6 +41,7 @@ func ExecShellWithEnv(ctx context.Context, command string, env []string) (string
 type streamWriter struct {
 	mu      sync.Mutex
 	buf     bytes.Buffer
+	decoder chunkDecoder
 	onChunk func(string) error
 }
 
@@ -48,10 +49,24 @@ func (w *streamWriter) Write(p []byte) (n int, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.buf.Write(p)
-	if w.onChunk != nil {
-		_ = w.onChunk(ConvertEncoding(string(p)))
-	}
+	w.sendLocked(p, false)
 	return len(p), nil
+}
+
+// flush sends what is left of an incomplete character after the last write.
+func (w *streamWriter) flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.sendLocked(nil, true)
+}
+
+func (w *streamWriter) sendLocked(p []byte, final bool) {
+	if w.onChunk == nil {
+		return
+	}
+	if chunk := w.decoder.decode(p, final); chunk != "" {
+		_ = w.onChunk(chunk)
+	}
 }
 
 func (w *streamWriter) String() string {
@@ -130,11 +145,12 @@ func ExecShellWithEnvStream(ctx context.Context, command string, env []string, o
 		cmd.Dir = os.TempDir()
 	}
 
-	writer := &streamWriter{onChunk: onChunk}
+	writer := &streamWriter{decoder: chunkDecoder{transformer: simplifiedchinese.GBK.NewDecoder()}, onChunk: onChunk}
 	cmd.Stdout = writer
 	cmd.Stderr = writer
 
 	runErr := cmd.Run()
+	writer.flush()
 	output := writer.String()
 
 	if ctx.Err() != nil {

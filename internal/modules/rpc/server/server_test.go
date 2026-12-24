@@ -7,6 +7,7 @@ import (
 
 	pb "github.com/gocronx-team/gocron/internal/modules/rpc/proto"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 )
 
 type captureTaskStream struct {
@@ -62,6 +63,28 @@ func TestRunStreamReturnsIncrementalOutput(t *testing.T) {
 		}
 	}
 	if output.String() != "firstsecond" {
+		t.Fatalf("streamed output = %q", output.String())
+	}
+}
+
+// Protobuf refuses strings that are not valid UTF-8, so a chunk that ends in
+// the middle of a character would end the stream with an error.
+func TestRunStreamSendsValidUTF8(t *testing.T) {
+	stream := &captureTaskStream{ctx: context.Background()}
+	err := new(Server).RunStream(&pb.TaskRequest{
+		Id: 1, Timeout: 5, Command: `printf 'ok \345\244'; sleep 0.1; printf '\207'`,
+	}, stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	for _, resp := range stream.responses {
+		if _, err := proto.Marshal(resp); err != nil {
+			t.Fatalf("chunk %q cannot be sent: %v", resp.Output, err)
+		}
+		output.WriteString(resp.Output)
+	}
+	if output.String() != "ok 备" {
 		t.Fatalf("streamed output = %q", output.String())
 	}
 }
