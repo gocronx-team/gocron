@@ -146,7 +146,7 @@ jobs:
           git config user.name "$GITHUB_ACTOR"
           git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
 
-      - uses: helm/chart-releaser-action@v1.7.0
+      - uses: helm/chart-releaser-action@v1.9.0
         with:
           charts_dir: helm
           skip_existing: true
